@@ -16,7 +16,9 @@ import "base:intrinsics"
 import "base:runtime"
 
 when ODIN_PLATFORM_SUBTARGET == .Android {
-	@(link_name = "__wrap_main")
+	// `require` keeps the procedure in the program: nothing in Odin code
+	// references it — raylib reaches it through the linker's --wrap=main.
+	@(link_name = "__wrap_main", linkage = "strong", require)
 	android_wrap_main :: proc "c" (argc: i32, argv: [^]cstring) -> i32 {
 		context = runtime.default_context()
 		intrinsics.__entry_point()
