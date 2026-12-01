@@ -1,0 +1,10 @@
+build/
+deps/
+data.txt
+smoke_data.txt
+
+# Android build outputs (produced by .github/workflows/android.yml)
+android/app/lib/
+android/app/assets/
+*.apk
+*.aab

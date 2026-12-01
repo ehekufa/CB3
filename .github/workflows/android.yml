@@ -1,0 +1,135 @@
+name: Android APK
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  apk:
+    name: Build APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Release binaries live on GitHub releases; the sandbox/CI can fetch them
+      # even when third-party asset CDNs are blocked elsewhere.
+      - name: Install Odin
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/odin.tar.gz \
+            https://github.com/odin-lang/Odin/releases/download/dev-2026-11a/odin-linux-amd64-dev-2026-11a.tar.gz
+          mkdir -p /tmp/odin-extract
+          tar -xzf /tmp/odin.tar.gz -C /tmp/odin-extract
+          odin_bin=$(find /tmp/odin-extract -maxdepth 3 -type f -name odin | head -n 1)
+          test -n "$odin_bin"
+          ODIN_ROOT_DIR=$(dirname "$odin_bin")
+          echo "$ODIN_ROOT_DIR" >> "$GITHUB_PATH"
+          echo "ODIN_ROOT=$ODIN_ROOT_DIR" >> "$GITHUB_ENV"
+          "$odin_bin" version
+
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Locate Android SDK and NDK
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          test -n "$SDK"
+          test -d "$SDK"
+          ndk=$(ls -d "$SDK"/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -z "$ndk" ]; then
+            yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018" || true
+            ndk=$(ls -d "$SDK"/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)
+          fi
+          test -n "$ndk"
+          test -d "$ndk"
+          if ! ls -d "$SDK"/build-tools/* >/dev/null 2>&1 || ! ls -d "$SDK"/platforms/android-* >/dev/null 2>&1; then
+            yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" "build-tools;34.0.0" "platforms;android-34" || true
+          fi
+          ls -d "$SDK"/build-tools/* | sort -V | tail -n 1
+          ls -d "$SDK"/platforms/android-* | sort -V | tail -n 1
+          echo "ODIN_ANDROID_SDK=$SDK" >> "$GITHUB_ENV"
+          echo "ODIN_ANDROID_NDK=$ndk" >> "$GITHUB_ENV"
+
+      - name: Checkout raylib 6.2
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch 6.2 https://github.com/raysan5/raylib.git deps/raylib
+
+      - name: Build raylib (static, arm64-v8a)
+        run: |
+          set -euo pipefail
+          cmake -S deps/raylib -B build/raylib-android \
+            -DPLATFORM=Android \
+            -DANDROID_NDK="$ODIN_ANDROID_NDK" \
+            -DCMAKE_TOOLCHAIN_FILE="$ODIN_ANDROID_NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-29 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DWITH_PIC=ON
+          cmake --build build/raylib-android -j"$(nproc)"
+          raylib_a=$(find build/raylib-android -name libraylib.a | head -n 1)
+          test -n "$raylib_a"
+          echo "RAYLIB_LIB_DIR=$(dirname "$raylib_a")" >> "$GITHUB_ENV"
+
+      # ODIN_OS is `.Linux` for Android too (Android is Linux + subtarget),
+      # so the desktop branch of vendor/raylib/raylib.odin would try to link
+      # X11 and the prebuilt desktop archive. Skip that branch on Android so
+      # the final `else` (`foreign import "system:raylib"`) is taken instead.
+      - name: Patch raylib bindings for Android
+        run: |
+          set -euo pipefail
+          f="$ODIN_ROOT/vendor/raylib/raylib.odin"
+          grep -q 'else when ODIN_OS == .Linux' "$f"
+          sed -i 's/else when ODIN_OS == .Linux[[:space:]]*{/else when ODIN_OS == .Linux \&\& ODIN_PLATFORM_SUBTARGET != .Android {/' "$f"
+          grep -q 'ODIN_PLATFORM_SUBTARGET != .Android' "$f"
+
+      - name: Build game shared library
+        run: |
+          set -euo pipefail
+          mkdir -p android/app/lib/arm64-v8a
+          odin build src \
+            -target:linux_arm64 \
+            -subtarget:android \
+            -minimum-os-version:29 \
+            -build-mode:shared \
+            -out:android/app/lib/arm64-v8a/libmain.so \
+            -extra-linker-flags:"-L$RAYLIB_LIB_DIR -llog -lEGL -lGLESv2 -lOpenSLES -latomic -u ANativeActivity_onCreate -Wl,--wrap=fopen -Wl,--wrap=main"
+          test -s android/app/lib/arm64-v8a/libmain.so
+          file android/app/lib/arm64-v8a/libmain.so
+
+      - name: Package APK
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.android
+          "$JAVA_HOME/bin/keytool" -genkeypair -keystore ~/.android/debug.keystore \
+            -alias androiddebugkey -storepass android -keypass android \
+            -keyalg RSA -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+          # The game opens "assets/..." with raylib's fopen wrapper, which
+          # resolves paths against the APK's assets/ root, so the files must
+          # live one level deeper inside the bundle's assets directory.
+          mkdir -p android/app/assets/assets
+          cp -r assets/. android/app/assets/assets/
+          odin bundle android android/app -minimum-os-version:29 -out:cubic-battle.apk
+          test -s cubic-battle.apk
+
+      - name: Verify APK
+        run: |
+          set -euo pipefail
+          bt=$(ls -d "$ODIN_ANDROID_SDK"/build-tools/* | sort -V | tail -n 1)
+          "$bt/apksigner" verify --print-certs cubic-battle.apk
+          "$bt/zipalign" -c -P 16 4 cubic-battle.apk
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: cubic-battle-apk
+          path: cubic-battle.apk
