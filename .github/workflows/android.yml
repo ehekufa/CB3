@@ -62,10 +62,30 @@ jobs:
           set -euo pipefail
           git clone --depth 1 --branch 6.2 https://github.com/raysan5/raylib.git deps/raylib
 
+      # On failure the step emits ::error:: annotations (readable through the
+      # GitHub API) with the relevant log lines, because raw run logs are not
+      # downloadable from every sandbox.
       - name: Build raylib (static, arm64-v8a)
         run: |
           set -euo pipefail
-          cmake -S deps/raylib -B build/raylib-android \
+          report_failure() {
+            log=$1
+            label=$2
+            echo "::error::${label}: error-like lines from the log:"
+            grep -E "error:|Error|ERROR|FAILED|fatal|undefined reference|cannot find|No such file" "$log" \
+              | tail -n 25 | while IFS= read -r line; do echo "::error::${label}: $line"; done
+            echo "::error::${label}: --- last log lines ---"
+            tail -n 15 "$log" | while IFS= read -r line; do echo "::error::${label}: $line"; done
+            {
+              echo "### ${label} failed"
+              echo '```'
+              tail -n 150 "$log"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          }
+          cfg=/tmp/raylib_configure.log
+          bld=/tmp/raylib_build.log
+          if ! cmake -S deps/raylib -B build/raylib-android \
             -DPLATFORM=Android \
             -DANDROID_NDK="$ODIN_ANDROID_NDK" \
             -DCMAKE_TOOLCHAIN_FILE="$ODIN_ANDROID_NDK/build/cmake/android.toolchain.cmake" \
@@ -73,10 +93,19 @@ jobs:
             -DANDROID_PLATFORM=android-29 \
             -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_SHARED_LIBS=OFF \
-            -DWITH_PIC=ON
-          cmake --build build/raylib-android -j"$(nproc)"
+            -DWITH_PIC=ON > "$cfg" 2>&1; then
+            report_failure "$cfg" "raylib-configure"
+            exit 1
+          fi
+          if ! cmake --build build/raylib-android -j"$(nproc)" > "$bld" 2>&1; then
+            report_failure "$bld" "raylib-build"
+            exit 2
+          fi
           raylib_a=$(find build/raylib-android -name libraylib.a | head -n 1)
-          test -n "$raylib_a"
+          if [ -z "$raylib_a" ]; then
+            echo "::error::libraylib.a not found under build/raylib-android"
+            exit 1
+          fi
           echo "RAYLIB_LIB_DIR=$(dirname "$raylib_a")" >> "$GITHUB_ENV"
 
       # ODIN_OS is `.Linux` for Android too (Android is Linux + subtarget),
@@ -95,13 +124,29 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p android/app/lib/arm64-v8a
-          odin build src \
+          log=/tmp/odin_build.log
+          if ! odin build src \
             -target:linux_arm64 \
             -subtarget:android \
             -minimum-os-version:29 \
             -build-mode:shared \
             -out:android/app/lib/arm64-v8a/libmain.so \
-            -extra-linker-flags:"-L$RAYLIB_LIB_DIR -llog -lEGL -lGLESv2 -lOpenSLES -latomic -u ANativeActivity_onCreate -Wl,--wrap=fopen -Wl,--wrap=main"
+            -extra-linker-flags:"-L$RAYLIB_LIB_DIR -llog -lEGL -lGLESv2 -lOpenSLES -latomic -u ANativeActivity_onCreate -Wl,--wrap=fopen -Wl,--wrap=main" \
+            > "$log" 2>&1; then
+            echo "::error::odin build failed; error-like lines:"
+            grep -E "error|Error|ERROR|undefined|cannot|ld\." "$log" \
+              | tail -n 30 | while IFS= read -r line; do echo "::error::odin: $line"; done
+            echo "::error::odin: --- last log lines ---"
+            tail -n 20 "$log" | while IFS= read -r line; do echo "::error::odin: $line"; done
+            {
+              echo "### odin build failed"
+              echo '```'
+              tail -n 200 "$log"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          cat "$log"
           test -s android/app/lib/arm64-v8a/libmain.so
           file android/app/lib/arm64-v8a/libmain.so
 
@@ -118,7 +163,22 @@ jobs:
           # live one level deeper inside the bundle's assets directory.
           mkdir -p android/app/assets/assets
           cp -r assets/. android/app/assets/assets/
-          odin bundle android android/app -minimum-os-version:29 -out:cubic-battle.apk
+          log=/tmp/odin_bundle.log
+          if ! odin bundle android android/app -minimum-os-version:29 -out:cubic-battle.apk > "$log" 2>&1; then
+            echo "::error::odin bundle failed; error-like lines:"
+            grep -E "error|Error|ERROR|cannot|No such|failed" "$log" \
+              | tail -n 30 | while IFS= read -r line; do echo "::error::bundle: $line"; done
+            echo "::error::bundle: --- last log lines ---"
+            tail -n 20 "$log" | while IFS= read -r line; do echo "::error::bundle: $line"; done
+            {
+              echo "### odin bundle failed"
+              echo '```'
+              tail -n 200 "$log"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          cat "$log"
           test -s cubic-battle.apk
 
       - name: Verify APK
