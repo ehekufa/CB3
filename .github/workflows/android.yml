@@ -93,6 +93,7 @@ jobs:
             -DANDROID_PLATFORM=android-29 \
             -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_SHARED_LIBS=OFF \
+            -DBUILD_EXAMPLES=OFF \
             -DWITH_PIC=ON > "$cfg" 2>&1; then
             report_failure "$cfg" "raylib-configure"
             exit 1
