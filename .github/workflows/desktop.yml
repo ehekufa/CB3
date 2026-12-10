@@ -1,0 +1,222 @@
+name: Desktop (Windows / Linux)
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ODIN_VERSION: dev-2026-11a
+  RAYLIB_VERSION: "6.2"
+
+jobs:
+  linux:
+    name: Linux x64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install system libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libx11-dev libxcursor-dev libxrandr-dev libxinerama-dev libxi-dev \
+            libxext-dev libxfixes-dev libwayland-dev libxkbcommon-dev \
+            libgl1-mesa-dev libglu1-mesa-dev libglfw3-dev libasound2-dev zip
+
+      # Use the same Odin release as android.yml, but replace the vendored
+      # raylib archive with the official 6.2 release binary. This avoids
+      # depending on Git LFS pointers inside the compiler distribution.
+      - name: Install Odin and raylib 6.2
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p deps/odin deps/raylib
+          curl -fsSL -o deps/odin.tar.gz \
+            "https://github.com/odin-lang/Odin/releases/download/${ODIN_VERSION}/odin-linux-amd64-${ODIN_VERSION}.tar.gz"
+          tar -xzf deps/odin.tar.gz -C deps/odin
+          odin_bin=$(find deps/odin -type f -name odin -print -quit)
+          test -n "$odin_bin"
+          chmod +x "$odin_bin"
+          odin_bin=$(readlink -f "$odin_bin")
+          odin_root=$(dirname "$odin_bin")
+
+          curl -fsSL -o deps/raylib.tar.gz \
+            "https://github.com/raysan5/raylib/releases/download/${RAYLIB_VERSION}/raylib-${RAYLIB_VERSION}_linux_amd64.tar.gz"
+          tar -xzf deps/raylib.tar.gz -C deps/raylib
+          raylib_a=$(find deps/raylib -type f -name libraylib.a -print -quit)
+          test -n "$raylib_a"
+          test "$(stat -c%s "$raylib_a")" -gt 100000
+          mkdir -p "$odin_root/vendor/raylib/linux"
+          cp "$raylib_a" "$odin_root/vendor/raylib/linux/libraylib.a"
+
+          echo "$odin_root" >> "$GITHUB_PATH"
+          echo "ODIN_BIN=$odin_bin" >> "$GITHUB_ENV"
+          echo "ODIN_ROOT=$odin_root" >> "$GITHUB_ENV"
+          "$odin_bin" version
+
+      - name: Check and build
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          "$ODIN_BIN" check src -define:RAYLIB_SHARED=false
+          "$ODIN_BIN" build src \
+            -out:build/cubic-battle \
+            -define:RAYLIB_SHARED=false
+          test -s build/cubic-battle
+          file build/cubic-battle
+
+      - name: Package portable ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          pkg=dist/CubicBattle
+          mkdir -p "$pkg"
+          cp build/cubic-battle "$pkg/"
+          cp -r assets "$pkg/"
+          cp README.md LICENSE "$pkg/"
+          cat > "$pkg/cubic-battle.sh" <<'EOF'
+          #!/bin/sh
+          cd "$(dirname "$0")" || exit 1
+          exec ./cubic-battle "$@"
+          EOF
+          chmod +x "$pkg/cubic-battle" "$pkg/cubic-battle.sh"
+          cat > "$pkg/README-PC.txt" <<'EOF'
+          Cubic Battle — портативная сборка для Linux x64
+
+          Запуск: ./cubic-battle.sh  (или ./cubic-battle из этой папки)
+          Smoke-тест: ./cubic-battle --smoke
+
+          Игра ищет assets/ и сохраняет data.txt в текущей рабочей директории,
+          поэтому запускайте её из папки архива. Если после распаковки потерялся
+          бит исполняемости: chmod +x cubic-battle cubic-battle.sh
+
+          Нужны системные библиотеки X11/Wayland и OpenGL (обычно уже установлены
+          в desktop-дистрибутиве Linux). raylib 6.2 встроена статически.
+          EOF
+          (cd "$pkg" && ./cubic-battle --smoke)
+          (cd dist && zip -r -q ../cubic-battle-linux-x64.zip CubicBattle)
+          test -s cubic-battle-linux-x64.zip
+          ls -lh cubic-battle-linux-x64.zip
+
+      - name: Upload Linux ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: cubic-battle-linux-x64
+          path: cubic-battle-linux-x64.zip
+          if-no-files-found: error
+
+  windows:
+    name: Windows x64
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Same approach as the Linux job: official Odin release + official
+      # raylib 6.2 MSVC static library copied into Odin's vendor directory.
+      - name: Install Odin and raylib 6.2
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path deps\odin, deps\raylib | Out-Null
+          $odinUrl = "https://github.com/odin-lang/Odin/releases/download/{0}/odin-windows-amd64-{0}.zip" -f $env:ODIN_VERSION
+          curl.exe -fsSL -o deps\odin.zip $odinUrl
+          if ($LASTEXITCODE -ne 0) { throw 'failed to download Odin' }
+          tar.exe -xf deps\odin.zip -C deps\odin
+          if ($LASTEXITCODE -ne 0) { throw 'failed to extract Odin' }
+          $odin = @(Get-ChildItem -Path deps\odin -Recurse -Filter odin.exe -File)[0]
+          if (-not $odin) { throw 'odin.exe not found' }
+          $root = $odin.Directory.FullName
+
+          $raylibUrl = "https://github.com/raysan5/raylib/releases/download/{0}/raylib-{0}_win64_msvc16.zip" -f $env:RAYLIB_VERSION
+          curl.exe -fsSL -o deps\raylib.zip $raylibUrl
+          if ($LASTEXITCODE -ne 0) { throw 'failed to download raylib' }
+          tar.exe -xf deps\raylib.zip -C deps\raylib
+          if ($LASTEXITCODE -ne 0) { throw 'failed to extract raylib' }
+          $raylibLib = @(Get-ChildItem -Path deps\raylib -Recurse -Filter raylib.lib -File)[0]
+          if (-not $raylibLib) { throw 'raylib.lib not found' }
+          if ($raylibLib.Length -lt 100000) { throw 'raylib.lib looks invalid' }
+          $target = Join-Path $root 'vendor\raylib\windows\raylib.lib'
+          New-Item -ItemType Directory -Force -Path (Split-Path $target) | Out-Null
+          Copy-Item -Path $raylibLib.FullName -Destination $target -Force
+
+          "ODIN_BIN=$($odin.FullName)" | Add-Content -Path $env:GITHUB_ENV -Encoding utf8
+          "ODIN_ROOT=$root" | Add-Content -Path $env:GITHUB_ENV -Encoding utf8
+          & $odin.FullName version
+          if ($LASTEXITCODE -ne 0) { throw 'odin version failed' }
+
+      # Odin links Windows builds with link.exe from MSVC.
+      - name: Set up MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Check and build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & $env:ODIN_BIN check src -define:RAYLIB_SHARED=false
+          if ($LASTEXITCODE -ne 0) { throw 'odin check failed' }
+          New-Item -ItemType Directory -Force -Path build | Out-Null
+          & $env:ODIN_BIN build src -out:build/cubic-battle.exe -define:RAYLIB_SHARED=false
+          if ($LASTEXITCODE -ne 0) { throw 'odin build failed' }
+          if (-not (Test-Path build\cubic-battle.exe)) { throw 'cubic-battle.exe was not produced' }
+          Get-Item build\cubic-battle.exe | Select-Object FullName, Length
+
+      - name: Package portable ZIP
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pkg = 'dist\CubicBattle'
+          if (Test-Path dist) { Remove-Item -Recurse -Force dist }
+          New-Item -ItemType Directory -Force -Path $pkg, "$pkg\assets" | Out-Null
+          Copy-Item build\cubic-battle.exe $pkg
+          Copy-Item -Path assets\* -Destination "$pkg\assets" -Recurse -Force
+          Copy-Item README.md, LICENSE $pkg
+          Set-Content -Path "$pkg\cubic-battle.bat" -Value @(
+            '@echo off'
+            'cd /d "%~dp0"'
+            'cubic-battle.exe %*'
+          ) -Encoding ascii
+          Set-Content -Path "$pkg\README-PC.txt" -Value @(
+            'Cubic Battle — портативная сборка для Windows x64'
+            ''
+            'Запуск: cubic-battle.bat (или cubic-battle.exe из этой папки)'
+            'Smoke-тест: cubic-battle.exe --smoke'
+            ''
+            'Игра ищет assets/ и сохраняет data.txt в текущей рабочей директории,'
+            'поэтому запускайте её из папки архива. raylib 6.2 встроена статически;'
+            'для запуска достаточно обычного комплекта Visual C++ runtime в Windows.'
+          ) -Encoding utf8
+          Push-Location $pkg
+          try {
+            & .\cubic-battle.exe --smoke
+            if ($LASTEXITCODE -ne 0) { throw 'smoke test failed' }
+          } finally {
+            Pop-Location
+          }
+          Compress-Archive -Path $pkg -DestinationPath cubic-battle-windows-x64.zip -Force
+          if (-not (Test-Path cubic-battle-windows-x64.zip)) { throw 'ZIP was not produced' }
+          Get-Item cubic-battle-windows-x64.zip | Select-Object FullName, Length
+
+      - name: Upload Windows ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: cubic-battle-windows-x64
+          path: cubic-battle-windows-x64.zip
+          if-no-files-found: error

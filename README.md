@@ -39,6 +39,24 @@ odin build src -out:build/cubic-battle -define:RAYLIB_SHARED=true \
   -extra-linker-flags:"-rdynamic -Wl,-rpath,$ODIN_ROOT/vendor/raylib/linux build/py_stubs.o"
 ```
 
+## ПК (Windows / Linux)
+
+Портативные сборки для ПК собираются в
+`.github/workflows/desktop.yml` при каждом push, PR и вручную — так же,
+как Android-workflow. Используются Odin `dev-2026-11a` и статическая
+raylib `6.2` из официальных релизов; устанавливать raylib отдельно не нужно.
+
+Артефакты workflow:
+
+- `cubic-battle-windows-x64.zip` — `cubic-battle.exe`, `assets/`,
+  `cubic-battle.bat` и краткая инструкция;
+- `cubic-battle-linux-x64.zip` — `cubic-battle`, `assets/`,
+  `cubic-battle.sh` и краткая инструкция.
+
+Запускайте игру через `.bat`/`.sh` или напрямую из папки архива: она ищет
+`assets/` и пишет `data.txt` в текущей рабочей директории. Перед упаковкой
+CI запускает `--smoke` и проверяет игровую логику без дисплея.
+
 ## Android (APK)
 
 APK собирается автоматически в GitHub Actions — ветка
@@ -96,6 +114,7 @@ src/
   ui.odin       шрифты, текст, скруглённые прямоугольники, цвета
 android/app/    AndroidManifest.xml, res/, lib/ и assets/ (генерируются в CI)
 .github/workflows/android.yml  CI-сборка APK
+.github/workflows/desktop.yml  CI-сборка ПК-версий (Windows/Linux)
 py_stubs.c      заглушки символов CPython для raylib-колеса
 assets/         спрайты и аудио оригинала
 ```

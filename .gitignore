@@ -8,3 +8,7 @@ android/app/lib/
 android/app/assets/
 *.apk
 *.aab
+
+# Desktop build outputs (produced by .github/workflows/desktop.yml)
+dist/
+cubic-battle-*.zip
